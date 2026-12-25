@@ -15,6 +15,7 @@ pub const Preset = struct {
 
 pub const PRESETS = [_]Preset{
     .{ .name = "opencode", .default_endpoint = "http://localhost:4099/v1", .default_model = "opencode" },
+    .{ .name = "opencode-go", .default_endpoint = "https://opencode.ai/inference/go/openai/v1", .default_model = "deepseek-v4.1-flash" },
     .{ .name = "kilo", .default_endpoint = "https://api.kilo.ai/api/gateway", .default_model = "nex-agi/nex-n2.5-pro:free" },
     .{ .name = "zai", .default_endpoint = "https://api.z.ai/v1", .default_model = "glm-4.5-air" },
     .{ .name = "kimi", .default_endpoint = "https://api.moonshot.cn/v1", .default_model = "kimi-k2-0711" },
@@ -51,10 +52,13 @@ pub fn build(
     return OpenAIProvider.init(alloc, preset.name, endpoint, model, api_key, transport);
 }
 
-test "presets cover exactly the five required providers" {
-    try std.testing.expectEqual(@as(usize, 6), PRESETS.len);
+test "presets cover the required providers plus opencode-go" {
+    try std.testing.expectEqual(@as(usize, 7), PRESETS.len);
     // The Kilo API lives at /api/gateway; /v1 serves the marketing site and 404s.
     try std.testing.expectEqualStrings("https://api.kilo.ai/api/gateway", findPreset("kilo").?.default_endpoint);
+    const oc = findPreset("opencode-go").?;
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/go/openai/v1", oc.default_endpoint);
+    try std.testing.expectEqualStrings("deepseek-v4.1-flash", oc.default_model);
     try std.testing.expect(findPreset("kimi") != null);
     try std.testing.expect(findPreset("openai_custom") != null);
     try std.testing.expect(findPreset("anthropic") == null);

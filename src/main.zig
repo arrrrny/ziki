@@ -365,6 +365,8 @@ fn runGoal(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sessio
         try emitErr("could not build provider");
         return;
     };
+    // Workaround for arrrrny/ziki#30: stable session identity for OpenCode Go.
+    prov_impl.session_key = session_id;
     const prov = prov_impl.toProvider();
     defer prov_impl.deinit(alloc); // models_hint captured by the error-path probe
 
@@ -585,6 +587,8 @@ fn runResume(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sess
         try emitErr("could not build provider");
         return;
     };
+    // Workaround for arrrrny/ziki#30: stable session identity for OpenCode Go.
+    prov_impl.session_key = session_id;
     const prov = prov_impl.toProvider();
     defer prov_impl.deinit(alloc); // models_hint captured by the error-path probe
 
