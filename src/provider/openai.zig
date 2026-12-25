@@ -6,7 +6,7 @@ const Header = @import("transport.zig").Header;
 const HttpResponse = @import("transport.zig").HttpResponse;
 
 /// OpenAI-compatible Chat Completions client. This is the single reference
-/// provider (spec 004); the five required providers are config presets over it
+/// provider (spec 004); the seven required providers are config presets over it
 /// (no per-provider branching — OCP).
 pub const OpenAIProvider = struct {
     provider_name: []const u8,

@@ -16,8 +16,30 @@ const Header = tr.Header;
 // test itself passes: the in-process proxy answers CONNECT with 503, so the
 // TLS path surfaces `error.ProxyConnectFailed` before any handshake.
 //
-// Run it on its own when TLS is in scope:
-//   zig test src/provider/transport_tls.zig
+// Run it on its own when TLS is in scope (note: as a standalone root this
+// fails to resolve ../compat.zig outside the module path — build it through
+// `zig build test`, which imports it via tests.zig).
+
+// ## F1 manual harness (review finding, ziki #34)
+//
+// The headline #31 path — CONNECT to an `https://` proxy carrying Basic creds,
+// nested TLS over the tunnel, and the HopWriter flush chain — has no in-process
+// test: Zig 0.16's loopback limitation (a listener and a client on one Threaded
+// Io never exchange bytes) blocks it. The https-proxy-with-creds PARSING is
+// already unit-tested in transport.zig ("makeProxy encodes userinfo credentials
+// as Basic authorization"). Exercise the end-to-end path manually:
+//
+// 1. Run a real HTTPS forward proxy that requires Basic auth (e.g. stunnel or
+//    squid in upstream TLS mode, or mitmproxy with an upstream HTTPS proxy).
+// 2. Point ziki at it, e.g. proxy_url = "https://user:pass@proxy-host:3129"
+//    (config.toml or the --proxy flag).
+// 3. Run a goal against an https provider (e.g. opencode-go) and confirm the
+//    proxy log shows `CONNECT target:443` with
+//    `Proxy-Authorization: Basic <base64(user:pass)>`, a `200` tunnel, a
+//    successful nested TLS handshake, and a `200` from the target.
+//
+// That manual run is the live harness for the coverage gap the default suite
+// leaves open.
 
 /// 0.16.0 loopback tests are disabled (see specs/018-zig-0.16-migration/tdd/
 /// verification.md): a listener and a client on one Threaded Io never exchange

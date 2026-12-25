@@ -4,8 +4,8 @@ const provider = @import("provider.zig");
 const OpenAIProvider = @import("openai.zig").OpenAIProvider;
 const Transport = @import("transport.zig").Transport;
 
-/// The five required providers (FR-004). Each is a config-driven
-/// OpenAIProvider instance — one client, five presets, zero branching (OCP).
+/// The seven required providers (FR-004). Each is a config-driven
+/// OpenAIProvider instance — one client, seven presets, zero branching (OCP).
 /// Endpoints/models are defaults; config overrides them (FR-005).
 pub const Preset = struct {
     name: []const u8,
@@ -30,7 +30,7 @@ pub fn findPreset(name: []const u8) ?Preset {
     return null;
 }
 
-/// Build a Provider for one of the five names. endpoint/model override the
+/// Build a Provider for one of the seven names. endpoint/model override the
 /// preset defaults when non-empty; api_key is required for hosted providers.
 ///
 /// Returns the provider struct **by value**: the caller must keep the result in

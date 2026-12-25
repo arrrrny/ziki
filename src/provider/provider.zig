@@ -91,7 +91,7 @@ pub const CompletionRequest = struct {
     budget_tokens: ?u64 = null,
 };
 
-/// Model backend boundary (DI). All five providers implement this one
+/// Model backend boundary (DI). All provider presets flow through this one
 /// interface so the executor is provider-agnostic (LSP, DIP).
 pub const Provider = struct {
     ctx: *anyopaque,

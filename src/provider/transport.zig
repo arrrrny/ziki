@@ -453,7 +453,9 @@ fn initClientTrust(client: *std.http.Client) void {
     var bundle: std.crypto.Certificate.Bundle = .empty;
     bundle.rescan(client.allocator, client.io, now) catch {
         bundle.deinit(client.allocator);
-        client.now = now;
+        // Leave `now`/ca_bundle unset so fetch seeds trust itself as before
+        // (workaround for arrrrny/ziki#31: an empty trust state on the failure
+        // path is what std.http expects, not a seeded `now` with no bundle).
         return;
     };
     client.ca_bundle = bundle;

@@ -4,7 +4,7 @@ const compat = @import("../compat.zig");
 const presets = @import("../provider/presets.zig");
 
 /// Resolved provider configuration (FR-005). Loaded from environment then
-/// optionally a config file; only the five required providers are accepted.
+/// optionally a config file; only the seven required providers are accepted.
 pub const Config = struct {
     active_provider: []const u8,
     endpoint: []const u8,

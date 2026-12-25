@@ -352,7 +352,7 @@ fn runGoal(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sessio
     defer if (session_prov) |sp| alloc.free(sp);
     const effective = provider_override orelse (session_prov orelse cfg.active_provider);
     if (presets.findPreset(effective) == null) {
-        try emitErr("unknown provider — must be one of the six required providers");
+        try emitErr("unknown provider — must be one of the seven required providers");
         return;
     }
 
@@ -574,7 +574,7 @@ fn runResume(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sess
     defer if (session_prov) |sp| alloc.free(sp);
     const effective = provider_override orelse (session_prov orelse cfg.active_provider);
     if (presets.findPreset(effective) == null) {
-        try emitErr("unknown provider — must be one of the six required providers");
+        try emitErr("unknown provider — must be one of the seven required providers");
         return;
     }
 
