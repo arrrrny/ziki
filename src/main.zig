@@ -352,7 +352,7 @@ fn runGoal(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sessio
     defer if (session_prov) |sp| alloc.free(sp);
     const effective = provider_override orelse (session_prov orelse cfg.active_provider);
     if (presets.findPreset(effective) == null) {
-        try emitErr("unknown provider — must be one of the six required providers");
+        try emitErr("unknown provider — must be one of the seven required providers");
         return;
     }
 
@@ -365,6 +365,8 @@ fn runGoal(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sessio
         try emitErr("could not build provider");
         return;
     };
+    // Workaround for arrrrny/ziki#30: stable session identity for OpenCode Go.
+    prov_impl.session_key = session_id;
     const prov = prov_impl.toProvider();
     defer prov_impl.deinit(alloc); // models_hint captured by the error-path probe
 
@@ -572,7 +574,7 @@ fn runResume(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sess
     defer if (session_prov) |sp| alloc.free(sp);
     const effective = provider_override orelse (session_prov orelse cfg.active_provider);
     if (presets.findPreset(effective) == null) {
-        try emitErr("unknown provider — must be one of the six required providers");
+        try emitErr("unknown provider — must be one of the seven required providers");
         return;
     }
 
@@ -585,6 +587,8 @@ fn runResume(alloc: Allocator, tokens: [][]const u8, state_dir: []const u8, sess
         try emitErr("could not build provider");
         return;
     };
+    // Workaround for arrrrny/ziki#30: stable session identity for OpenCode Go.
+    prov_impl.session_key = session_id;
     const prov = prov_impl.toProvider();
     defer prov_impl.deinit(alloc); // models_hint captured by the error-path probe
 

@@ -47,6 +47,9 @@ pub const HttpTransport = struct {
     }
     pub fn deinit(self: *HttpTransport) void {
         if (self.proxy) |p| {
+            // Workaround for arrrrny/ziki#31: authorization is a separate
+            // allocation created by makeProxy for userinfo-carrying proxies.
+            if (p.authorization) |a| self.alloc.free(a);
             self.alloc.free(p.host.bytes);
             self.alloc.destroy(p);
         }
@@ -119,12 +122,20 @@ pub const HttpTransport = struct {
         if (self.proxy) |p| {
             client.http_proxy = p;
             client.https_proxy = p;
+            // Workaround for arrrrny/ziki#31: Zig 0.16's std.http client only
+            // seeds its TLS trust state (`now` + CA bundle) for TLS targets,
+            // then panics in `Connection.Tls.create` when an HTTP target goes
+            // through an HTTPS proxy. Seed it up front for TLS proxies.
+            if (p.protocol == .tls) initClientTrust(&client);
         }
 
         const result = try client.fetch(.{
             .method = m,
             .location = .{ .url = url },
-            .payload = body,
+            // Workaround for arrrrny/ziki#29: a zero-length payload is still
+            // non-null, so GET hit `assert(r.method.requestHasBody())`;
+            // null selects the bodiless path.
+            .payload = if (m == .GET) null else body,
             .response_writer = &w,
             .extra_headers = req_headers[0..n],
         });
@@ -152,6 +163,40 @@ fn requestViaConnectTls(
     var stream = try proxy.host.connect(compat.io(), proxy.port, .{ .mode = .stream });
     defer stream.close(compat.io());
 
+    // Workaround for arrrrny/ziki#31: the proxy hop itself can be TLS
+    // (`https://` proxy, as kimi's proxy_url is) and carry Basic credentials.
+    // CONNECT travels over that outer hop; the target TLS tunnel is layered on
+    // top of it.
+    var tcp_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var tcp_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var tcp_reader = stream.reader(compat.io(), &tcp_read_buf);
+    var tcp_writer = stream.writer(compat.io(), &tcp_write_buf);
+    var outer_app_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var outer_app_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var outer_entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+    var outer_tls: std.crypto.tls.Client = undefined;
+    var has_outer_tls = false;
+    var proxy_reader: *std.Io.Reader = &tcp_reader.interface;
+    var proxy_writer: *std.Io.Writer = &tcp_writer.interface;
+    if (proxy.protocol == .tls) {
+        compat.io().random(&outer_entropy);
+        outer_tls = try std.crypto.tls.Client.init(
+            &tcp_reader.interface,
+            &tcp_writer.interface,
+            .{
+                .host = .{ .explicit = proxy.host.bytes },
+                .ca = .no_verification, // TODO: proper cert verification
+                .write_buffer = &outer_app_write_buf,
+                .read_buffer = &outer_app_read_buf,
+                .entropy = &outer_entropy,
+                .realtime_now = std.Io.Timestamp.now(compat.io(), .real),
+            },
+        );
+        has_outer_tls = true;
+        proxy_reader = &outer_tls.reader;
+        proxy_writer = &outer_tls.writer;
+    }
+
     // 2. Send CONNECT request
     var connect_buf: [2048]u8 = undefined;
     var connect_w = std.Io.Writer.fixed(&connect_buf);
@@ -167,52 +212,57 @@ fn requestViaConnectTls(
     try connect_w.writeAll(try std.fmt.bufPrint(&port_buf, "{d}", .{target_port}));
     try connect_w.writeAll("\r\n");
     try connect_w.writeAll("User-Agent: ziki/0.1\r\n");
+    if (proxy.authorization) |auth| {
+        try connect_w.writeAll("Proxy-Authorization: ");
+        try connect_w.writeAll(auth);
+        try connect_w.writeAll("\r\n");
+    }
     try connect_w.writeAll("\r\n");
 
     const connect_req = connect_w.buffered();
-    var connect_stream_w_buf: [2048]u8 = undefined;
-    var connect_stream_w = stream.writer(compat.io(), &connect_stream_w_buf);
-    try connect_stream_w.interface.writeAll(connect_req);
-    try connect_stream_w.interface.flush();
+    try proxy_writer.writeAll(connect_req);
+    try proxy_writer.flush();
+    try tcp_writer.interface.flush();
 
     // 3. Read CONNECT response
-    var connect_resp_buf: [4096]u8 = undefined;
-    var connect_r = stream.reader(compat.io(), &connect_resp_buf);
-    const cir = &connect_r.interface;
-
     // Read status line
-    const status_line = (try cir.takeDelimiter('\n')) orelse return error.ProxyConnectFailed;
+    const status_line = (try proxy_reader.takeDelimiter('\n')) orelse return error.ProxyConnectFailed;
     if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 200") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 200")) {
         // Discard rest of response for debugging
-        _ = cir.discardRemaining() catch {};
+        _ = proxy_reader.discardRemaining() catch {};
         return error.ProxyConnectFailed;
     }
 
     // Read headers until empty line
     while (true) {
-        const line = (try cir.takeDelimiter('\n')) orelse break;
+        const line = (try proxy_reader.takeDelimiter('\n')) orelse break;
         if (line.len <= 2) break; // empty line (CRLF or LF)
     }
 
-    // 4. Wrap the stream with TLS
-    // TLS requires buffers of at least min_buffer_len. The stream reader/writer
+    // 4. Wrap the proxy hop with TLS to the target.
+    // TLS requires buffers of at least min_buffer_len. The hop reader/writer
     // need their OWN ciphertext buffers; the Client's read_buffer/write_buffer
     // are the decrypted/plaintext side and must NOT alias the stream buffers,
     // or the two layers clobber each other and the response read hangs
     // (see Client.zig: reader.buffer = options.read_buffer, input = stream reader).
-    var tls_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
-    var tls_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
     var tls_app_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
     var tls_app_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
-
-    var tls_input = stream.reader(compat.io(), &tls_read_buf);
-    var tls_output = stream.writer(compat.io(), &tls_write_buf);
+    var hop_out_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    // Workaround for arrrrny/ziki#31: with an HTTPS proxy the inner TLS output
+    // feeds the outer TLS client, whose flush does not flush the socket writer.
+    // HopWriter chains that flush so the inner handshake/request reach the wire.
+    var hop_writer: HopWriter = undefined;
+    var inner_output: *std.Io.Writer = &tcp_writer.interface;
+    if (has_outer_tls) {
+        hop_writer = HopWriter.init(&hop_out_buf, &outer_tls, &tcp_writer.interface);
+        inner_output = &hop_writer.writer;
+    }
 
     var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
     compat.io().random(&entropy);
     var tls_client = try std.crypto.tls.Client.init(
-        &tls_input.interface,
-        &tls_output.interface,
+        proxy_reader,
+        inner_output,
         .{
             .host = .{ .explicit = target_host },
             .ca = .no_verification, // TODO: proper cert verification
@@ -266,9 +316,13 @@ fn requestViaConnectTls(
     // when full, and its `drain` only advances the underlying stream writer's
     // buffer (it never flushes to the socket). For small requests neither
     // happens automatically, so flush explicitly: encrypt the buffered plaintext
-    // into the stream writer, then push the ciphertext onto the wire.
+    // into the hop writer, then push any outer-TLS ciphertext, then the wire.
     try tls_client.writer.flush();
-    try tls_output.interface.flush();
+    if (has_outer_tls) {
+        try hop_writer.writer.flush();
+    } else {
+        try tcp_writer.interface.flush();
+    }
 
     // 6. Read HTTP response from TLS
     const resp_mem = try alloc.alloc(u8, 8 * 1024 * 1024);
@@ -336,12 +390,76 @@ fn requestViaConnectTls(
     return .{ .status = status_code, .body = owned };
 }
 
+/// Writer adapter that feeds an inner TLS client's ciphertext into an outer
+/// TLS client and flushes the whole chain down to the TCP writer
+/// (workaround for arrrrny/ziki#31).
+const HopWriter = struct {
+    writer: std.Io.Writer,
+    outer: *std.crypto.tls.Client,
+    tcp_writer: *std.Io.Writer,
+
+    fn init(buf: []u8, outer: *std.crypto.tls.Client, tcp_writer: *std.Io.Writer) HopWriter {
+        return .{
+            .writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buf },
+            .outer = outer,
+            .tcp_writer = tcp_writer,
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *HopWriter = @alignCast(@fieldParentPtr("writer", w));
+        const buffered = w.buffered();
+        if (buffered.len > 0) {
+            self.outer.writer.writeAll(buffered) catch return error.WriteFailed;
+            w.end = 0;
+        }
+        var consumed: usize = 0;
+        for (data, 0..) |slice, i| {
+            const reps = if (i + 1 == data.len) splat else 1;
+            for (0..reps) |_| {
+                self.outer.writer.writeAll(slice) catch return error.WriteFailed;
+                consumed += slice.len;
+            }
+        }
+        return consumed;
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const self: *HopWriter = @alignCast(@fieldParentPtr("writer", w));
+        const buffered = w.buffered();
+        if (buffered.len > 0) {
+            self.outer.writer.writeAll(buffered) catch return error.WriteFailed;
+            w.end = 0;
+        }
+        self.outer.writer.flush() catch return error.WriteFailed;
+        self.tcp_writer.flush() catch return error.WriteFailed;
+    }
+};
+
 fn parseStatusCode(line: []const u8) !u16 {
     // HTTP/1.1 200 OK
     var parts = std.mem.splitScalar(u8, line, ' ');
     _ = parts.next(); // HTTP/1.1
     const code_str = parts.next() orelse return error.InvalidHttpResponse;
     return std.fmt.parseInt(u16, code_str, 10) catch return error.InvalidHttpResponse;
+}
+
+/// Populate the TLS trust state std.http.Client expects before it opens a TLS
+/// connection (workaround for arrrrny/ziki#31 — proxied HTTP targets need it
+/// before `fetch`, since fetch only scans for TLS targets).
+fn initClientTrust(client: *std.http.Client) void {
+    if (client.now != null) return;
+    const now = std.Io.Timestamp.now(client.io, .real);
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    bundle.rescan(client.allocator, client.io, now) catch {
+        bundle.deinit(client.allocator);
+        // Leave `now`/ca_bundle unset so fetch seeds trust itself as before
+        // (workaround for arrrrny/ziki#31: an empty trust state on the failure
+        // path is what std.http expects, not a seeded `now` with no bundle).
+        return;
+    };
+    client.ca_bundle = bundle;
+    client.now = now;
 }
 
 /// Build a std.http.Client.Proxy from a proxy URL. Returns an error on a
@@ -353,12 +471,23 @@ fn makeProxy(alloc: Allocator, url: []const u8) !*std.http.Client.Proxy {
     // raw, so dupe it to guarantee HttpTransport.deinit can always free it.
     const host_raw = try uri.getHostAlloc(alloc);
     const host = try alloc.dupe(u8, host_raw.bytes);
+    errdefer alloc.free(host);
     const port: u16 = uri.port orelse if (protocol == .tls) 443 else 80;
+    // Workaround for arrrrny/ziki#31: honor userinfo credentials on the proxy
+    // URL (kimi's proxy_url carries user:password), encoded as Basic auth.
+    const authorization: ?[]const u8 = if (uri.user != null or uri.password != null) blk: {
+        const buf = try alloc.alloc(u8, std.http.Client.basic_authorization.valueLengthFromUri(uri));
+        errdefer alloc.free(buf);
+        const value = std.http.Client.basic_authorization.value(uri, buf);
+        std.debug.assert(value.len == buf.len);
+        break :blk buf;
+    } else null;
+    errdefer if (authorization) |a| alloc.free(a);
     const p = try alloc.create(std.http.Client.Proxy);
     p.* = .{
         .protocol = protocol,
         .host = .{ .bytes = host },
-        .authorization = null,
+        .authorization = authorization,
         .port = port,
         .supports_connect = true,
     };
@@ -427,6 +556,20 @@ test "makeProxy parses https with explicit port" {
     }
     try std.testing.expectEqual(std.http.Client.Protocol.tls, p.protocol);
     try std.testing.expectEqual(@as(u16, 3128), p.port);
+}
+
+test "makeProxy encodes userinfo credentials as Basic authorization (issue #31)" {
+    const alloc = std.testing.allocator;
+    const p = try makeProxy(alloc, "https://proxy:secret-token@proxy-node.zuzu.dev");
+    defer {
+        if (p.authorization) |a| alloc.free(a);
+        alloc.free(p.host.bytes);
+        alloc.destroy(p);
+    }
+    try std.testing.expectEqual(std.http.Client.Protocol.tls, p.protocol);
+    try std.testing.expectEqualStrings("proxy-node.zuzu.dev", p.host.bytes);
+    try std.testing.expectEqual(@as(u16, 443), p.port);
+    try std.testing.expectEqualStrings("Basic cHJveHk6c2VjcmV0LXRva2Vu", p.authorization.?);
 }
 
 test "makeProxy rejects malformed url" {

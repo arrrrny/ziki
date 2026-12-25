@@ -6,7 +6,7 @@ const Header = @import("transport.zig").Header;
 const HttpResponse = @import("transport.zig").HttpResponse;
 
 /// OpenAI-compatible Chat Completions client. This is the single reference
-/// provider (spec 004); the five required providers are config presets over it
+/// provider (spec 004); the seven required providers are config presets over it
 /// (no per-provider branching — OCP).
 pub const OpenAIProvider = struct {
     provider_name: []const u8,
@@ -15,6 +15,9 @@ pub const OpenAIProvider = struct {
     api_key: []const u8,
     transport: Transport,
     alloc: Allocator,
+    /// Session identity for the OpenCode Go `x-opencode-session` header
+    /// (workaround for arrrrny/ziki#30). Empty falls back to the first message.
+    session_key: []const u8 = "",
     /// Comma-joined model ids from the gateway's models list, captured when a
     /// model-id rejection triggered the error-path probe (spec 014 US4).
     models_hint: ?[]u8 = null,
@@ -108,7 +111,7 @@ pub const OpenAIProvider = struct {
         const body = try buildRequestBody(alloc, self.model, req.messages, req.tools);
         defer alloc.free(body);
 
-        var headers: [2]Header = undefined;
+        var headers: [4]Header = undefined;
         var n: usize = 0;
         headers[n] = .{ .name = "content-type", .value = "application/json" };
         n += 1;
@@ -121,6 +124,24 @@ pub const OpenAIProvider = struct {
             headers[n] = .{ .name = "authorization", .value = auth };
             n += 1;
         }
+        // Workaround for arrrrny/ziki#30: OpenCode Go rejects chat requests
+        // without x-opencode-session (400 MissingSessionID). Derive it the way
+        // kimi does and identify as the opencode client on opencode.ai.
+        var opencode_session: []const u8 = "";
+        if (isOpencodeEndpoint(self.endpoint)) {
+            const cache_key = if (self.session_key.len > 0)
+                self.session_key
+            else if (req.messages.len > 0)
+                req.messages[0].content
+            else
+                "ziki";
+            opencode_session = try opencodeSessionId(alloc, cache_key, self.api_key);
+            headers[n] = .{ .name = "x-opencode-session", .value = opencode_session };
+            n += 1;
+            headers[n] = .{ .name = "user-agent", .value = "opencode/1.17.0" };
+            n += 1;
+        }
+        defer if (opencode_session.len > 0) alloc.free(opencode_session);
 
         const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{self.endpoint});
         defer alloc.free(url);
@@ -145,6 +166,42 @@ pub const OpenAIProvider = struct {
         return try parseResponse(alloc, resp.body);
     }
 };
+
+fn isOpencodeEndpoint(endpoint: []const u8) bool {
+    const uri = std.Uri.parse(endpoint) catch return false;
+    const host = uri.host orelse return false;
+    const name = switch (host) {
+        .raw => |h| h,
+        .percent_encoded => |h| h,
+    };
+    return std.mem.eql(u8, name, "opencode.ai") or std.mem.endsWith(u8, name, ".opencode.ai");
+}
+
+/// OpenCode Go session id: `ses_` + sha256(cacheKey)[:20] + sha256(apiKey)[:6]
+/// in lowercase hex, matching kimi's `opencodeSessionHeaders`. With no API key
+/// the fingerprint is omitted and the cache-key hash fills all 26 chars.
+fn opencodeSessionId(alloc: Allocator, cache_key: []const u8, api_key: []const u8) ![]u8 {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var key_hash: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(cache_key, &key_hash, .{});
+    var api_hash: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(api_key, &api_hash, .{});
+    const digits = "0123456789abcdef";
+    const session_hex_len: usize = if (api_key.len > 0) 20 else 26;
+    const fingerprint_hex_len: usize = if (api_key.len > 0) 6 else 0;
+    var out: [4 + 26]u8 = undefined;
+    @memcpy(out[0..4], "ses_");
+    for (key_hash[0 .. session_hex_len / 2], 0..) |b, i| {
+        out[4 + i * 2] = digits[b >> 4];
+        out[4 + i * 2 + 1] = digits[b & 0x0f];
+    }
+    for (api_hash[0 .. fingerprint_hex_len / 2], 0..) |b, i| {
+        const at = 4 + session_hex_len + i * 2;
+        out[at] = digits[b >> 4];
+        out[at + 1] = digits[b & 0x0f];
+    }
+    return alloc.dupe(u8, out[0..]);
+}
 
 fn buildRequestBody(alloc: Allocator, model: []const u8, messages: []const provider.ChatMessage, tools: []const provider.ToolSpec) ![]u8 {
     var buf = try std.ArrayList(u8).initCapacity(alloc, 0);
@@ -357,9 +414,11 @@ const CapTransport = struct {
     methods: std.ArrayList([]u8),
     urls: std.ArrayList([]u8),
     auths: std.ArrayList([]u8),
+    sessions: std.ArrayList([]u8),
+    agents: std.ArrayList([]u8),
 
     fn init(alloc: Allocator, script: []const CapResp) CapTransport {
-        return .{ .alloc = alloc, .script = script, .methods = .empty, .urls = .empty, .auths = .empty };
+        return .{ .alloc = alloc, .script = script, .methods = .empty, .urls = .empty, .auths = .empty, .sessions = .empty, .agents = .empty };
     }
     fn toTransport(self: *CapTransport) Transport {
         return .{ .ctx = self, .vtable = &vtable };
@@ -372,10 +431,16 @@ const CapTransport = struct {
         try self.methods.append(self.alloc, try alloc.dupe(u8, method));
         try self.urls.append(self.alloc, try alloc.dupe(u8, url));
         var auth: []const u8 = "";
+        var session: []const u8 = "";
+        var agent: []const u8 = "";
         for (headers) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "authorization")) auth = h.value;
+            if (std.ascii.eqlIgnoreCase(h.name, "x-opencode-session")) session = h.value;
+            if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) agent = h.value;
         }
         try self.auths.append(self.alloc, try alloc.dupe(u8, auth));
+        try self.sessions.append(self.alloc, try alloc.dupe(u8, session));
+        try self.agents.append(self.alloc, try alloc.dupe(u8, agent));
         const s = self.script[@min(self.idx, self.script.len - 1)];
         self.idx += 1;
         return .{ .status = s.status, .body = try alloc.dupe(u8, s.body) };
@@ -390,8 +455,49 @@ const CapTransport = struct {
         self.urls.deinit(self.alloc);
         for (self.auths.items) |a| self.alloc.free(a);
         self.auths.deinit(self.alloc);
+        for (self.sessions.items) |s| self.alloc.free(s);
+        self.sessions.deinit(self.alloc);
+        for (self.agents.items) |a| self.alloc.free(a);
+        self.agents.deinit(self.alloc);
     }
 };
+
+test "opencodeSessionId matches kimi's derivation (issue #30)" {
+    const alloc = std.testing.allocator;
+    const with_key = try opencodeSessionId(alloc, "session_0923e81c-92bb-4bf0-80d8-4d0dbfdbd067", "sk-probe");
+    defer alloc.free(with_key);
+    try std.testing.expectEqualStrings("ses_15e24457e565a45ada428b6a72", with_key);
+    const without_key = try opencodeSessionId(alloc, "session_0923e81c-92bb-4bf0-80d8-4d0dbfdbd067", "");
+    defer alloc.free(without_key);
+    try std.testing.expectEqualStrings("ses_15e24457e565a45ada426cb6e5", without_key);
+    try std.testing.expect(isOpencodeEndpoint("https://opencode.ai/inference/go/openai/v1"));
+    try std.testing.expect(isOpencodeEndpoint("https://sub.opencode.ai/v1"));
+    try std.testing.expect(!isOpencodeEndpoint("https://api.kilo.ai/api/gateway"));
+}
+
+test "complete sends x-opencode-session and opencode user-agent only on opencode endpoints (issue #30)" {
+    const alloc = std.testing.allocator;
+    const ok_body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}";
+    const script = [_]CapResp{.{ .status = 200, .body = ok_body }};
+    const req: provider.CompletionRequest = .{ .messages = &.{.{ .role = .user, .content = "hi" }}, .tools = &.{} };
+
+    var ct = CapTransport.init(alloc, &script);
+    defer ct.deinit();
+    var p = OpenAIProvider.init(alloc, "opencode-go", "https://opencode.ai/inference/go/openai/v1", "deepseek-v4.1-flash", "sk-probe", ct.toTransport());
+    p.session_key = "session_0923e81c-92bb-4bf0-80d8-4d0dbfdbd067";
+    const r = try p.toProvider().complete(alloc, req);
+    defer alloc.free(r.message.content);
+    try std.testing.expectEqualStrings("ses_15e24457e565a45ada428b6a72", ct.sessions.items[0]);
+    try std.testing.expectEqualStrings("opencode/1.17.0", ct.agents.items[0]);
+
+    var ct2 = CapTransport.init(alloc, &script);
+    defer ct2.deinit();
+    var p2 = OpenAIProvider.init(alloc, "kilo", "https://api.kilo.ai/api/gateway", "kilo-auto/free", "sk-probe", ct2.toTransport());
+    const r2 = try p2.toProvider().complete(alloc, req);
+    defer alloc.free(r2.message.content);
+    try std.testing.expectEqualStrings("", ct2.sessions.items[0]);
+    try std.testing.expectEqualStrings("", ct2.agents.items[0]);
+}
 
 test "complete maps 401/403 to credential errors (A3)" {
     const alloc = std.testing.allocator;
