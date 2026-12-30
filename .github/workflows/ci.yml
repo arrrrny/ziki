@@ -5,15 +5,17 @@ permissions:
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   push:
     branches: [master]
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
+    if: github.event.action != 'closed'
     name: zig ${{ matrix.zig }} build test
     runs-on: ubuntu-latest
     timeout-minutes: 20
